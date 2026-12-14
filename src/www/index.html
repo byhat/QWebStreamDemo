@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QWebStreamDemo</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='%236ec18e'/></svg>">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden;
+               background: #0c1014; color: #dfe7ef;
+               font: 13px/1.5 system-ui, sans-serif; }
+  #wrap { position: fixed; inset: 0; display: flex;
+          align-items: center; justify-content: center; }
+  video { width: 100vw; height: 100vh; object-fit: contain; background: #000;
+          touch-action: none; }
+  #hud { position: fixed; left: 10px; top: 10px; z-index: 4;
+         background: rgba(12,16,20,.82); border: 1px solid #2a3542;
+         border-radius: 8px; padding: 8px 12px;
+         font: 12px/1.6 ui-monospace, monospace;
+         white-space: pre; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="wrap"><video id="v" autoplay playsinline muted></video></div>
+<div id="hud">connecting...</div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const video = $('v'), hud = $('hud');
+
+const pc = new RTCPeerConnection({ iceServers: [] });
+const dc = pc.createDataChannel('input', { ordered: true });
+pc.addTransceiver('video', { direction: 'recvonly' });
+
+window.pc = pc; window.dc = dc; window.sid = null;
+
+let stats = '';
+function hudShow(msg) {
+  hud.textContent = (msg || '') ||
+    `state: ${pc.connectionState}\ndc: ${dc.readyState}${stats}`;
+}
+
+pc.ontrack = e => {
+  const stream = (e.streams && e.streams.length) ? e.streams[0] : new MediaStream([e.track]);
+  if (video.srcObject !== stream)
+    video.srcObject = stream;
+  video.play().catch(() => {});
+};
+pc.onconnectionstatechange = () => hudShow();
+dc.onopen = () => hudShow();
+dc.onclose = () => hudShow('datachannel closed, reload the page');
+
+function send(obj) { if (dc.readyState === 'open') dc.send(JSON.stringify(obj)); }
+function post(path, obj) {
+  return fetch(path, { method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(obj) })
+    .then(r => r.json().then(j => { if (!r.ok) throw new Error(j.error || r.status); return j; }));
+}
+
+const pendingCands = [];
+function postIce(c) {
+  post('/ice', { id: window.sid, candidate: c.candidate,
+                 sdpMLineIndex: c.sdpMLineIndex }).catch(() => {});
+}
+pc.onicecandidate = e => {
+  if (!e.candidate)
+    return;
+  if (window.sid)
+    postIce(e.candidate);
+  else
+    pendingCands.push(e.candidate);
+};
+
+(async () => {
+  await pc.setLocalDescription(await pc.createOffer());
+  const answer = await post('/offer', { sdp: pc.localDescription.sdp, type: 'offer' });
+  window.sid = answer.id;
+  await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+  for (const c of pendingCands.splice(0))
+    postIce(c);
+  pollOurCandidates();
+})().catch(e => hudShow('error: ' + e.message));
+
+async function pollOurCandidates() {
+  try {
+    const j = await (await fetch('/ice?id=' + encodeURIComponent(window.sid))).json();
+    for (const c of (j.candidates || []))
+      await pc.addIceCandidate({ candidate: c.candidate,
+                                 sdpMLineIndex: c.sdpMLineIndex });
+  } catch (_) {}
+  if (pc.connectionState !== 'connected' && pc.connectionState !== 'closed')
+    setTimeout(pollOurCandidates, 300);
+}
+
+let lastBytes = 0, lastTime = 0;
+setInterval(async () => {
+  const all = await pc.getStats();
+  all.forEach(s => {
+    if (s.type === 'inbound-rtp' && s.kind === 'video') {
+      const now = performance.now();
+      if (lastBytes && s.bytesReceived > lastBytes) {
+        const mbps = 8 * (s.bytesReceived - lastBytes) / (now - lastTime) / 1000;
+        stats = `\n${(s.framesPerSecond || 0).toFixed(0)} fps · ${mbps.toFixed(1)} Mbps`;
+        hudShow();
+      }
+      lastBytes = s.bytesReceived; lastTime = now;
+    }
+  });
+}, 1000);
+
+function norm(e) {
+  const r = video.getBoundingClientRect();
+  const vw = video.videoWidth || r.width, vh = video.videoHeight || r.height;
+  const s = Math.min(r.width / vw, r.height / vh);
+  const cw = vw * s, ch = vh * s;
+  const ox = r.left + (r.width - cw) / 2, oy = r.top + (r.height - ch) / 2;
+  return { x: Math.min(1, Math.max(0, (e.clientX - ox) / cw)),
+           y: Math.min(1, Math.max(0, (e.clientY - oy) / ch)) };
+}
+const mods = e => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0);
+
+function sendMouse(e, kind) {
+  const p = norm(e);
+  send({ t: 'm', e: kind, x: p.x, y: p.y,
+         b: e.button, btns: e.buttons, m: mods(e) });
+}
+
+let lastDown = 0, lastDownAt = null, lastMove = 0;
+video.addEventListener('pointerdown', e => {
+  video.setPointerCapture(e.pointerId);
+  const now = performance.now();
+  const isDbl = lastDownAt && now - lastDown < 500 &&
+                Math.hypot(e.clientX - lastDownAt.x, e.clientY - lastDownAt.y) < 6;
+  lastDown = now;
+  lastDownAt = { x: e.clientX, y: e.clientY };
+  const p = norm(e);
+  send({ t: 'm', e: isDbl ? 'dbl' : 'down', x: p.x, y: p.y,
+         b: e.button, btns: e.buttons, m: mods(e) });
+});
+video.addEventListener('pointermove', e => {
+  const now = performance.now();
+  if (now - lastMove < 25) return;
+  lastMove = now;
+  sendMouse(e, 'move');
+});
+video.addEventListener('pointerup',      e => sendMouse(e, 'up'));
+video.addEventListener('pointercancel', e => sendMouse(e, 'up'));
+video.addEventListener('contextmenu', e => e.preventDefault());
+
+video.addEventListener('wheel', e => {
+  e.preventDefault();
+  const p = norm(e);
+  const k = e.deltaMode === 1 ? 48 : 1.2;
+  send({ t: 'w', x: p.x, y: p.y, dx: -Math.round(e.deltaX * k),
+         dy: -Math.round(e.deltaY * k), btns: e.buttons, m: mods(e) });
+}, { passive: false });
+
+const isFnKey = k => /^F\d{1,2}$/.test(k);
+document.addEventListener('keydown', e => {
+  if (isFnKey(e.key)) return;
+  e.preventDefault();
+  send({ t: 'k', e: 'down', k: e.key, r: e.repeat, m: mods(e) });
+});
+document.addEventListener('keyup', e => {
+  if (isFnKey(e.key)) return;
+  e.preventDefault();
+  send({ t: 'k', e: 'up', k: e.key, m: mods(e) });
+});
+</script>
+</body>
+</html>

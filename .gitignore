@@ -1,0 +1,19 @@
+# build directories
+build/
+build-*/
+
+# Qt Creator / IDE
+*.user
+*.user.*
+*.autosave
+.qtc/
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+CMakeUserPresets.json
+
+# artifacts
+*.qm
+moc_*.cpp
+.qtc_clangd/

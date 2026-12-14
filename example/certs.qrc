@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/webstream-example/certs">
+        <file alias="cert.pem">certs/cert.pem</file>
+        <file alias="key.pem">certs/key.pem</file>
+    </qresource>
+</RCC>
