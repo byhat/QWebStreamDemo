@@ -3,6 +3,7 @@
 #include "WebStreamer.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QFile>
 #include <QImage>
 #include <QJsonArray>
@@ -225,6 +226,8 @@ WebStreamer::Impl::Impl(WebStreamer *facade)
     m_gstOk = gst_init_check(nullptr, nullptr, &rawErr);
     GErrorRef gstErr{ rawErr };
     if (!m_gstOk) {
+        qWarning().noquote() << "webstream: gst_init failed:"
+                             << (gstErr ? gstErr->message : "?");
         setState(QStringLiteral("unavailable"));
         return;
     }
@@ -390,6 +393,7 @@ bool WebStreamer::Impl::start(quint16 port)
                 .arg(m_port);
     emit m_facade->urlChanged();
     setState(QStringLiteral("waiting"));
+    qInfo().noquote() << "webstream: open in a browser" << m_url;
     return true;
 }
 
@@ -826,7 +830,8 @@ void WebStreamer::Impl::onIceStateChanged(PeerSession *s, gint state)
 GstBusSyncReply WebStreamer::Impl::busSyncCb(GstBus *, GstMessage *msg, gpointer user)
 {
     auto *s = static_cast<PeerSession *>(user);
-    if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+    switch (GST_MESSAGE_TYPE(msg)) {
+    case GST_MESSAGE_ERROR: {
         GErrorRef err;
         GCharRef debug;
         {
@@ -839,12 +844,32 @@ GstBusSyncReply WebStreamer::Impl::busSyncCb(GstBus *, GstMessage *msg, gpointer
         const QString text = QStringLiteral("error: %1 (%2)")
                                  .arg(QString::fromUtf8(err ? err->message : "?"),
                                       QString::fromUtf8(debug ? debug.get() : "-"));
+        qWarning().noquote() << "webstream GST" << text;
         QMetaObject::invokeMethod(s->self->m_facade,
                                   [impl = s->self, id = s->id, text] {
                                       impl->setState(text);
                                       impl->removeSession(id);
                                   },
                                   Qt::QueuedConnection);
+        break;
+    }
+    case GST_MESSAGE_WARNING: {
+        GErrorRef err;
+        GCharRef debug;
+        {
+            GError *rawErr = nullptr;
+            gchar *rawDebug = nullptr;
+            gst_message_parse_warning(msg, &rawErr, &rawDebug);
+            err.reset(rawErr);
+            debug.reset(rawDebug);
+        }
+        qWarning().noquote() << "webstream GST warning:"
+                             << (err ? err->message : "?")
+                             << (debug ? debug.get() : "-");
+        break;
+    }
+    default:
+        break;
     }
     return GST_BUS_DROP;
 }

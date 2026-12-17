@@ -1,4 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -110,8 +113,15 @@ if(_webstream_have_gst)
     if(_webstream_tls_ok)
         target_compile_definitions(QWebStream PRIVATE WEBSTREAM_TLS)
     endif()
+    message(STATUS "webstream: WebRTC GUI streaming enabled (GStreamer found)")
 else()
     target_sources(QWebStream PRIVATE WebStreamerStub.cpp)
+    if(WEBSTREAM AND NOT ANDROID)
+        message(STATUS "webstream: GStreamer not found -> building the no-op stub "
+                       "(install GStreamer 1.24+ with plugins-bad/nice/srtp to enable)")
+    else()
+        message(STATUS "webstream: disabled for this platform")
+    endif()
 endif()
 
 target_link_libraries(QWebStream PUBLIC

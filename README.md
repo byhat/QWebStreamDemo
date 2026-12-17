@@ -53,8 +53,15 @@ allocation), so the header carries no GStreamer or Qt Network types.
 | `peerConnected` | true once at least one viewer has ICE connected |
 | `streamingEnabled` | master switch: `false` stops the server and all sessions, `true` restarts on the remembered port |
 
-The module prints nothing to the console by design: `state` is the
-reporting channel.
+`state` is the reporting channel; on top of it the module prints only
+diagnostics through Qt's logging categories — the browser URL on start
+(`qInfo`) and GStreamer failures/warnings (`qWarning`).
+
+Consuming from another project: `add_subdirectory(<QWebStreamDemo>/src)`
+is self-contained (it sets AUTOMOC/AUTORCC itself and needs none of the
+demo's top-level settings). On Android GStreamer is never probed and the
+no-op stub is built, so `state` reports `unavailable` — QML can hide the
+streaming UI with `visible: webStream.state !== "unavailable"`.
 
 ## HTTPS with a self-signed certificate
 
