@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QDebug>
 #include <QFile>
+#include <QGuiApplication>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -15,6 +16,15 @@
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUrlQuery>
+
+#if __has_include(<QtGui/qpa/qwindowsysteminterface.h>)
+#include <QtGui/qpa/qwindowsysteminterface.h>
+#define WEBSTREAM_QPA 1
+#else
+#define WEBSTREAM_QPA 0
+#endif
+
+#include <chrono>
 
 #ifdef WEBSTREAM_TLS
 #include <QSslCertificate>
@@ -95,6 +105,16 @@ struct GErrorDeleter {
 };
 using GErrorRef = std::unique_ptr<GError, GErrorDeleter>;
 
+bool isTextInput(const QObject *obj)
+{
+    for (const QMetaObject *mo = obj ? obj->metaObject() : nullptr; mo; mo = mo->superClass()) {
+        const QByteArray name = mo->className();
+        if (name == "QQuickTextInput" || name == "QQuickTextEdit")
+            return true;
+    }
+    return false;
+}
+
 }
 
 class WebStreamer::Impl : public QObject
@@ -143,6 +163,8 @@ private:
         GstElementRef pipeline;
         GstElementRef appsrc;
         GstElementRef webrtcbin;
+        GstWebRTCDataChannel *channel = nullptr;
+        std::atomic<bool> channelOpen{false};
         std::thread pusher;
         bool pusherRun = false;
         std::mutex candMutex;
@@ -150,6 +172,12 @@ private:
         bool peerConnected = false;
         qint64 lastFrameId = 0;
         QSize capsSize;
+
+        ~PeerSession()
+        {
+            if (channel)
+                g_object_unref(channel);
+        }
     };
 
     void onClientConnected();
@@ -169,6 +197,7 @@ private:
     void onIceStateChanged(PeerSession *s, gint state);
     static void iceCandidateCb(GstElement *self, guint mline, gchar *candidate, gpointer user);
     static void dataChannelCb(GstElement *self, GstWebRTCDataChannel *channel, gpointer user);
+    static void dcOpenCb(GstWebRTCDataChannel *channel, gpointer user);
     static void dcMessageCb(GstWebRTCDataChannel *channel, gchar *data, gpointer user);
     static void dcClosedCb(GstWebRTCDataChannel *channel, gpointer user);
     static void iceStateCb(GObject *obj, GParamSpec *pspec, gpointer user);
@@ -179,6 +208,10 @@ private:
     void statsTick();
 
     void handleInputMessage(const QByteArray &json);
+
+    void sendToSession(PeerSession *s, const QByteArray &json);
+    void sendToViewers(const QByteArray &json);
+    void sendImeState(PeerSession *only = nullptr);
 
     void setState(const QString &s);
     void setFps(int v);
@@ -216,6 +249,7 @@ private:
     QString m_url;
     int m_fps = 0;
     bool m_peerConnected = false;
+    bool m_imeActive = false;
 };
 
 WebStreamer::Impl::Impl(WebStreamer *facade)
@@ -240,6 +274,16 @@ WebStreamer::Impl::Impl(WebStreamer *facade)
     connect(&m_statsTimer, &QTimer::timeout, this, &Impl::statsTick);
     m_captureTimer.setInterval(40);
     m_statsTimer.setInterval(1000);
+
+    if (auto *gui = qGuiApp) {
+        connect(gui, &QGuiApplication::focusObjectChanged, this, [this](QObject *focus) {
+            const bool on = isTextInput(focus);
+            if (on == m_imeActive)
+                return;
+            m_imeActive = on;
+            sendImeState();
+        });
+    }
 }
 
 WebStreamer::Impl::~Impl()
@@ -772,8 +816,23 @@ void WebStreamer::Impl::iceCandidateCb(GstElement *, guint mline, gchar *candida
 
 void WebStreamer::Impl::dataChannelCb(GstElement *, GstWebRTCDataChannel *channel, gpointer user)
 {
+    auto *s = static_cast<PeerSession *>(user);
+    g_object_ref(channel);
+    g_signal_connect(channel, "on-open", G_CALLBACK(&Impl::dcOpenCb), user);
     g_signal_connect(channel, "on-message-string", G_CALLBACK(&Impl::dcMessageCb), user);
     g_signal_connect(channel, "on-close", G_CALLBACK(&Impl::dcClosedCb), user);
+    QMetaObject::invokeMethod(s->self->m_facade,
+                              [impl = s->self, s, channel] {
+                                  s->channel = channel;
+                                  if (impl->m_imeActive)
+                                      impl->sendImeState(s);
+                              },
+                              Qt::QueuedConnection);
+}
+
+void WebStreamer::Impl::dcOpenCb(GstWebRTCDataChannel *, gpointer user)
+{
+    static_cast<PeerSession *>(user)->channelOpen.store(true);
 }
 
 void WebStreamer::Impl::dcMessageCb(GstWebRTCDataChannel *, gchar *data, gpointer user)
@@ -939,6 +998,7 @@ void WebStreamer::Impl::statsTick()
 }
 
 namespace {
+
 Qt::KeyboardModifiers keyMods(int mask)
 {
     Qt::KeyboardModifiers m;
@@ -984,6 +1044,29 @@ Qt::Key specialKey(const QString &name)
 }
 }
 
+void WebStreamer::Impl::sendToSession(PeerSession *s, const QByteArray &json)
+{
+    if (s->channel && s->channelOpen.load())
+        gst_webrtc_data_channel_send_string(s->channel, json.constData());
+}
+
+void WebStreamer::Impl::sendToViewers(const QByteArray &json)
+{
+    for (auto &s : m_sessions)
+        sendToSession(s.get(), json);
+}
+
+void WebStreamer::Impl::sendImeState(PeerSession *only)
+{
+    const QByteArray json = QJsonDocument(
+        QJsonObject{ { "t", QStringLiteral("ime") }, { "on", m_imeActive } })
+        .toJson(QJsonDocument::Compact);
+    if (only)
+        sendToSession(only, json);
+    else
+        sendToViewers(json);
+}
+
 void WebStreamer::Impl::handleInputMessage(const QByteArray &json)
 {
     const QJsonObject o = QJsonDocument::fromJson(json).object();
@@ -1004,18 +1087,28 @@ void WebStreamer::Impl::handleInputMessage(const QByteArray &json)
                                        : (b == 1)        ? Qt::MiddleButton
                                        : (b == 2)        ? Qt::RightButton
                                                          : Qt::LeftButton;
+        const Qt::MouseButtons buttons = mouseButtons(o.value("btns").toInt());
+#if WEBSTREAM_QPA
+        const QEvent::Type et = isMove ? QEvent::MouseMove
+                              : e == "up" ? QEvent::MouseButtonRelease
+                                          : QEvent::MouseButtonPress;
+        const quint64 ts = quint64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        QWindowSystemInterface::handleMouseEvent(m_window, ts, local, global, buttons,
+                                                 button, et, keyMods(modsMask));
+#else
         const QEvent::Type et = e == "down" ? QEvent::MouseButtonPress
                               : e == "up"   ? QEvent::MouseButtonRelease
                               : e == "dbl"  ? QEvent::MouseButtonDblClick
                                             : QEvent::MouseMove;
         if (et == QEvent::MouseButtonDblClick) {
             QMouseEvent press(QEvent::MouseButtonPress, local, local, global, button,
-                              mouseButtons(o.value("btns").toInt()) | button, keyMods(modsMask));
+                              buttons | button, keyMods(modsMask));
             QCoreApplication::sendEvent(m_window, &press);
         }
-        QMouseEvent ev(et, local, local, global, button, mouseButtons(o.value("btns").toInt()),
-                       keyMods(modsMask));
+        QMouseEvent ev(et, local, local, global, button, buttons, keyMods(modsMask));
         QCoreApplication::sendEvent(m_window, &ev);
+#endif
     } else if (type == "w") {
         const QPoint angle(o.value("dx").toInt(), o.value("dy").toInt());
         QWheelEvent ev(local, global, QPoint(0, 0), angle,

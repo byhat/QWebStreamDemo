@@ -18,21 +18,72 @@
          border-radius: 8px; padding: 8px 12px;
          font: 12px/1.6 ui-monospace, monospace;
          white-space: pre; pointer-events: none; }
+  #kb { position: fixed; right: 10px; top: 10px; z-index: 5;
+        background: rgba(12,16,20,.82); border: 1px solid #2a3542;
+        border-radius: 8px; padding: 6px 10px;
+        font: 16px/1 system-ui, sans-serif; color: #dfe7ef; cursor: pointer; }
+  #ime { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px;
+         border: none; padding: 0; opacity: .01; z-index: 0; }
 </style>
 </head>
 <body>
 <div id="wrap"><video id="v" autoplay playsinline muted></video></div>
 <div id="hud">connecting...</div>
+<button id="kb" title="toggle keyboard">&#9000;</button>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const video = $('v'), hud = $('hud');
+const video = $('v'), hud = $('hud'), kb = $('kb');
 
 const pc = new RTCPeerConnection({ iceServers: [] });
 const dc = pc.createDataChannel('input', { ordered: true });
 pc.addTransceiver('video', { direction: 'recvonly' });
 
 window.pc = pc; window.dc = dc; window.sid = null;
+
+const ime = document.createElement('input');
+ime.id = 'ime';
+ime.autocapitalize = 'off';
+ime.autocomplete = 'off';
+ime.spellcheck = false;
+document.body.appendChild(ime);
+
+let imeWanted = false;
+let composing = false;
+let imeUp = false;
+
+function imeFocus() { ime.value = ''; ime.focus(); imeUp = true; }
+
+function keyTap(k, m) {
+  send({ t: 'k', e: 'down', k, m: m || 0 });
+  send({ t: 'k', e: 'up', k, m: m || 0 });
+}
+
+kb.addEventListener('pointerdown', e => e.preventDefault());
+kb.addEventListener('click', () => { imeUp ? ime.blur() : imeFocus(); });
+ime.addEventListener('blur', () => { imeUp = false; });
+
+ime.addEventListener('compositionstart', () => { composing = true; });
+ime.addEventListener('compositionend', e => {
+  composing = false;
+  const d = e.data || ime.value;
+  for (const ch of d)
+    keyTap(ch);
+  ime.value = '';
+});
+ime.addEventListener('input', e => {
+  if (composing)
+    return;
+  if (e.inputType === 'insertText' && e.data) {
+    for (const ch of e.data)
+      keyTap(ch);
+  } else if (e.inputType === 'deleteContentBackward') {
+    keyTap('Backspace');
+  } else if (e.inputType === 'insertLineBreak') {
+    keyTap('Enter');
+  }
+  ime.value = '';
+});
 
 let stats = '';
 function hudShow(msg) {
@@ -49,6 +100,16 @@ pc.ontrack = e => {
 pc.onconnectionstatechange = () => hudShow();
 dc.onopen = () => hudShow();
 dc.onclose = () => hudShow('datachannel closed, reload the page');
+dc.onmessage = e => {
+  const o = JSON.parse(e.data);
+  if (o.t === 'ime') {
+    imeWanted = !!o.on;
+    if (o.on)
+      imeFocus();
+    else if (document.activeElement === ime)
+      ime.blur();
+  }
+};
 
 function send(obj) { if (dc.readyState === 'open') dc.send(JSON.stringify(obj)); }
 function post(path, obj) {
@@ -129,6 +190,8 @@ function sendMouse(e, kind) {
 let lastDown = 0, lastDownAt = null, lastMove = 0;
 video.addEventListener('pointerdown', e => {
   video.setPointerCapture(e.pointerId);
+  if (imeWanted)
+    imeFocus();
   const now = performance.now();
   const isDbl = lastDownAt && now - lastDown < 500 &&
                 Math.hypot(e.clientX - lastDownAt.x, e.clientY - lastDownAt.y) < 6;
@@ -140,7 +203,7 @@ video.addEventListener('pointerdown', e => {
 });
 video.addEventListener('pointermove', e => {
   const now = performance.now();
-  if (now - lastMove < 25) return;
+  if (!e.buttons && now - lastMove < 25) return;
   lastMove = now;
   sendMouse(e, 'move');
 });
@@ -158,12 +221,12 @@ video.addEventListener('wheel', e => {
 
 const isFnKey = k => /^F\d{1,2}$/.test(k);
 document.addEventListener('keydown', e => {
-  if (isFnKey(e.key)) return;
+  if (isFnKey(e.key) || e.key === 'Unidentified') return;
   e.preventDefault();
   send({ t: 'k', e: 'down', k: e.key, r: e.repeat, m: mods(e) });
 });
 document.addEventListener('keyup', e => {
-  if (isFnKey(e.key)) return;
+  if (isFnKey(e.key) || e.key === 'Unidentified') return;
   e.preventDefault();
   send({ t: 'k', e: 'up', k: e.key, m: mods(e) });
 });
