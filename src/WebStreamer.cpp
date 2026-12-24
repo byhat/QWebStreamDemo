@@ -11,7 +11,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkInterface>
+#include <QQuickItem>
+#include <QQuickItemGrabResult>
 #include <QRegularExpression>
+#include <QSharedPointer>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -238,6 +241,7 @@ private:
     QImage m_latestFrame;
     qint64 m_frameId = 0;
     std::atomic<int> m_capturedFrames{0};
+    std::atomic<bool> m_capturePending{false};
 
     int m_streamW = 0;
     int m_streamH = 0;
@@ -938,22 +942,45 @@ void WebStreamer::Impl::captureTick()
     if (m_sessions.empty() || !m_window)
         return;
 
-    QImage img = m_window->grabWindow();
-    if (img.isNull())
+    // QQuickWindow::grabWindow() is a synchronous GPU/DWM readback: on
+    // Windows it stalls the GUI thread for up to ~1s per call on some driver
+    // stacks, which freezes the UI and throttles the stream to ~1fps.
+    // QQuickItem::grabToImage() on the window's content item renders to an
+    // FBO on the render thread and delivers the frame through ready(),
+    // keeping the GUI thread responsive. Ticks are skipped while a grab is
+    // in flight - the pipeline only ever needs the latest frame. The
+    // connection context is `this`, so a grab completing after shutdown()
+    // (or after Impl destruction) never touches freed state.
+    if (m_capturePending.exchange(true))
         return;
 
-    m_streamW = img.width();
-    m_streamH = img.height();
-
-    img = img.convertToFormat(QImage::Format_ARGB32);
-
-    {
-        std::lock_guard<std::mutex> lk(m_imgMutex);
-        m_latestFrame = std::move(img);
-        ++m_frameId;
+    QSharedPointer<QQuickItemGrabResult> result =
+            m_window->contentItem()->grabToImage(QSize());
+    if (!result) {
+        m_capturePending.store(false);
+        return;
     }
-    m_capturedFrames.fetch_add(1, std::memory_order_relaxed);
-    m_frameCv.notify_all();
+
+    QObject::connect(result.data(), &QQuickItemGrabResult::ready, this,
+                     [this, result]() {
+        m_capturePending.store(false);
+        QImage img = result->image();
+        if (img.isNull())
+            return;
+
+        m_streamW = img.width();
+        m_streamH = img.height();
+
+        img = img.convertToFormat(QImage::Format_ARGB32);
+
+        {
+            std::lock_guard<std::mutex> lk(m_imgMutex);
+            m_latestFrame = std::move(img);
+            ++m_frameId;
+        }
+        m_capturedFrames.fetch_add(1, std::memory_order_relaxed);
+        m_frameCv.notify_all();
+    });
 }
 
 void WebStreamer::Impl::pusherLoop(PeerSession *s)
